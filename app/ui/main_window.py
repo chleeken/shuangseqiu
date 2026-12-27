@@ -154,49 +154,59 @@ class MainWindow(tk.Tk):
         chart_body = ttk.Frame(self.tab_chart)
         chart_body.pack(fill="both", expand=True, pady=(0, 4))
         self.chart_panel = ChartPanel(chart_body)
+        # ChartPanel 本身是 tk.Frame，必须 pack 进 chart_body，
+        # 否则画布永远 1x1、切到图表页时拿到的是未布局的空画布。
+        self.chart_panel.pack(fill="both", expand=True)
 
     # ---------- 图表页：各类型绘制（均需先有分析结果） ----------
     def _draw_chart_red_freq(self):
-        if self._last_analysis is None:
-            auto_close_tip(self, "提示", "请先执行数据分析。", kind="warning")
-            return
-        self.notebook.select(self.tab_chart)
-        self.chart_panel.draw_red_freq(self._last_analysis.red_freq)
+        self._render_chart(lambda: self.chart_panel.draw_red_freq(
+            self._last_analysis.red_freq))
 
     def _draw_chart_blue_freq(self):
-        if self._last_analysis is None:
-            auto_close_tip(self, "提示", "请先执行数据分析。", kind="warning")
-            return
-        self.notebook.select(self.tab_chart)
-        self.chart_panel.draw_blue_freq(self._last_analysis.blue_freq)
+        self._render_chart(lambda: self.chart_panel.draw_blue_freq(
+            self._last_analysis.blue_freq))
 
     def _draw_chart_red_missing(self):
-        if self._last_analysis is None:
-            auto_close_tip(self, "提示", "请先执行数据分析。", kind="warning")
-            return
-        self.notebook.select(self.tab_chart)
-        self.chart_panel.draw_red_missing(self._last_analysis.red_missing)
+        self._render_chart(lambda: self.chart_panel.draw_red_missing(
+            self._last_analysis.red_missing))
 
     def _draw_chart_sum(self):
-        if self._last_analysis is None:
-            auto_close_tip(self, "提示", "请先执行数据分析。", kind="warning")
-            return
-        self.notebook.select(self.tab_chart)
-        self.chart_panel.draw_sum_hist(self._last_analysis.sum_dist)
+        self._render_chart(lambda: self.chart_panel.draw_sum_hist(
+            self._last_analysis.sum_dist))
 
     def _draw_chart_odd_even(self):
-        if self._last_analysis is None:
-            auto_close_tip(self, "提示", "请先执行数据分析。", kind="warning")
-            return
-        self.notebook.select(self.tab_chart)
-        self.chart_panel.draw_odd_even_pie(self._last_analysis.odd_even)
+        self._render_chart(lambda: self.chart_panel.draw_odd_even_pie(
+            self._last_analysis.odd_even))
 
     def _draw_chart_zone(self):
+        self._render_chart(lambda: self.chart_panel.draw_zone_ratio(
+            self._last_analysis.zone_ratio))
+
+    def _render_chart(self, draw_fn) -> None:
+        """统一的图表绘制流程：确保先有分析结果、切到图表页、
+        等待画布完成布局（拿到真实尺寸）后再绘制。
+
+        解决 Notebook 标签页刚切换时画布还是 1x1、直接绘制会因
+        绘图区为 0 而提前返回的问题。
+        """
         if self._last_analysis is None:
             auto_close_tip(self, "提示", "请先执行数据分析。", kind="warning")
             return
         self.notebook.select(self.tab_chart)
-        self.chart_panel.draw_zone_ratio(self._last_analysis.zone_ratio)
+
+        def _do_draw():
+            if not self.winfo_exists():
+                return
+            draw_fn()
+            self.update_idletasks()
+            w = self.chart_panel.canvas.winfo_width()
+            h = self.chart_panel.canvas.winfo_height()
+            if w < 100 or h < 80:
+                # 画布尚未布局完成，等 50ms 后重试
+                self.after(50, _do_draw)
+
+        _do_draw()
 
     # ---------- 日志区：固定 200px，带复制/清空 ----------
     def _build_log(self):
@@ -312,11 +322,10 @@ class MainWindow(tk.Tk):
         threading.Thread(target=worker, daemon=True).start()
 
     def on_chart(self):
-        if self._last_analysis is None:
-            auto_close_tip(self, "提示", "请先执行数据分析。", kind="warning")
-            return
-        self.notebook.select(self.tab_chart)
-        self.chart_panel.draw_red_freq(self._last_analysis.red_freq)
+        # 顶部"图表显示"按钮：走统一的 _render_chart 流程
+        # （等待画布布局完成后绘制红球频率图，默认展示）
+        self._render_chart(lambda: self.chart_panel.draw_red_freq(
+            self._last_analysis.red_freq))
 
     def on_generate(self):
         if self._busy:

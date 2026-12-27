@@ -65,6 +65,8 @@
 
 - Windows 10/11（64 位），**Python 3.10+**（当前开发环境为 3.14）
 - 联网下载历史数据时需可访问中国福彩网；离线分析与生成不需要网络
+- 运行依赖：`requests`（下载）、`polars`（统计）、`tkinter`（标准库，GUI 与手绘图表）
+  - 图表为**纯 Tkinter Canvas 手绘**，不依赖 matplotlib，减少打包体积与字体配置问题
 
 ## 安装依赖
 
@@ -114,10 +116,10 @@ python -m unittest tests.test_ssq -v
 | 下载失败/超时/403 | 网络受限或接口限流；降低频率、换网络，或改用「手动录入」/备用源 |
 | 启动报 `version conflict for package Tcl` / `Can't find a usable init.tcl` | 继承的 Nuitka onefile 临时目录污染了 `TCL_LIBRARY`/`TK_LIBRARY` 环境变量，指向了版本不匹配的 Tcl（如 8.6.15 而当前 Python 需 8.6.12）。`run.py` 已在启动时自动清除这两个变量；若仍报错，手动 `set TCL_LIBRARY=`（Windows）或 `unset TCL_LIBRARY TK_LIBRARY`（Linux/macOS）后再运行 |
 | 备用源解析为 0 条 | 500 页面结构变化或编码异常；改用官方接口或手动录入 |
-| 图表中文显示为方框 | 系统缺宋体/黑体；确认 Windows 字体存在，或在 `charts.py` 改 `Microsoft YaHei` |
+| 图表字体/显示异常 | 图表已改为纯 Tkinter Canvas 手绘，无需 matplotlib；中文显示依赖系统字体（宋体/Consolas），若为方框请确认系统字体存在 |
 | 生成提示「仅生成 N 组」 | 过滤条件过严/互相冲突；放宽和值、奇偶、三区、连号、重号限制 |
 | 找不到生成的数据库 | 查看 `data/generated/`；打包后数据目录在 EXE 同级而非源码目录 |
-| 打包后 `DLL load failed` | Polars/Matplotlib 原生依赖未收集；用 Nuitka `--include-package` 或 PyInstaller `--collect-all` |
+| 打包后 `DLL load failed` | Polars 原生依赖未收集；用 Nuitka `--include-package=polars` 或 PyInstaller `--collect-all polars` |
 | 数据库被占用 | 程序运行时勿删除/覆盖 `.db`/`-wal`/`-shm`；关闭程序后再复制 |
 
 ---
