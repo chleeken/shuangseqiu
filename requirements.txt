@@ -1,0 +1,6 @@
+requests>=2.31.0
+polars>=1.0.0
+matplotlib>=3.8.0
+# 备用 HTML 解析（可选，不装时使用正则兜底）
+beautifulsoup4>=4.12.0
+lxml>=5.0.0
