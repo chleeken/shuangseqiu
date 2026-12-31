@@ -28,6 +28,7 @@ class Exporter:
     @staticmethod
     def export_history_txt(db, out_path: Path) -> int:
         """导出历史开奖数据为 TXT，每行一期：期号 日期 红球6个 蓝球。"""
+        out_path = Path(out_path)  # filedialog 返回 str，统一为 Path
         rows = db.fetch_all(limit=None)
         lines = []
         for r in rows:
@@ -58,6 +59,7 @@ class Exporter:
     @staticmethod
     def export_groups_txt(groups: list[dict[str, Any]], out_path: Path) -> int:
         """导出 10 组号码为 TXT，每行一组：序号 红球6个 蓝球 和值 奇偶比 三区比。"""
+        out_path = Path(out_path)  # filedialog 返回 str，统一为 Path
         lines = []
         for i, g in enumerate(groups, 1):
             reds = " ".join(f"{n:02d}" for n in g["reds"])

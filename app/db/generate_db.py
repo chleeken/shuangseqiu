@@ -24,6 +24,63 @@ class GenerateDB:
         suffix = uuid.uuid4().hex[:4]
         return GENERATED_DIR / f"ssq_gen_{ts}_{suffix}.db"
 
+    @staticmethod
+    def list_batches() -> list[dict[str, Any]]:
+        """列出 data/generated/ 下所有批次库中的 batch 记录（按时间倒序）。
+
+        每个 .db 内含 1~N 个批次；返回 dict 列表，字段：
+        file / batch_id / created_at / strategy / window / group_count /
+        source_max_issue。供 UI「查看选号」浏览历史生成结果。
+        """
+        out: list[dict[str, Any]] = []
+        if not GENERATED_DIR.exists():
+            return out
+        for f in sorted(GENERATED_DIR.glob("ssq_gen_*.db"), reverse=True):
+            if f.name == "generated_index.db":
+                continue
+            try:
+                conn = sqlite3.connect(f, timeout=10)
+                conn.row_factory = sqlite3.Row
+                rows = conn.execute(
+                    "SELECT batch_id, created_at, strategy, window, group_count,"
+                    " source_max_issue FROM batch ORDER BY created_at DESC"
+                ).fetchall()
+                for r in rows:
+                    out.append({
+                        "file": str(f), "file_name": f.name,
+                        "batch_id": r["batch_id"],
+                        "created_at": r["created_at"],
+                        "strategy": r["strategy"],
+                        "window": r["window"],
+                        "group_count": r["group_count"],
+                        "source_max_issue": r["source_max_issue"],
+                    })
+                conn.close()
+            except sqlite3.Error:
+                # 文件损坏/占用时跳过，不影响其它批次
+                continue
+        return out
+
+    def load_batch_numbers(self, batch_id: str) -> list[dict[str, Any]]:
+        """读取某批次的全部号码，返回与 _render_result 兼容的 dict 列表。"""
+        rows = self.load_numbers(batch_id)
+        out = []
+        for r in rows:
+            reds = [r[f"red{i}"] for i in range(1, 7)]
+            out.append({
+                "reds": reds,
+                "blue": r["blue"],
+                "red_sum": r["red_sum"],
+                "odd_count": r["odd_count"],
+                "odd_even": (
+                    f"{r['odd_count']}:{6 - r['odd_count']}"
+                    if r["odd_count"] is not None else "-"),
+                "zone_ratio": r["zone_ratio"],
+                "consecutive": r["consecutive"],
+                "repeat_last": r["repeat_last"],
+            })
+        return out
+
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.file_path, timeout=30)
         conn.row_factory = sqlite3.Row

@@ -9,6 +9,7 @@ import sys
 import threading
 import tkinter as tk
 from tkinter import ttk, filedialog
+from pathlib import Path
 
 from config import (
     FONT_UI, FONT_UI_BOLD, FONT_LOG, GENERATE_GROUP_COUNT,
@@ -20,18 +21,20 @@ from app.downloader import Downloader
 from app.manual_input import ManualInputService
 from app.analyzer import Analyzer
 from app.generator import NumberGenerator, GenerateParams
+from app.smart_picker import SmartPicker, SmartParams
 from app.charts import ChartPanel
 from app.exporter import Exporter
 from app.utils.logger import LogBus
 from app.utils.dialog import auto_close_tip, error_dialog
+from app.utils.interval import compute_interval_stats
 
 
 class MainWindow(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("双色球历史数据分析与号码生成工具 V1.0")
-        self.geometry("1280x860")
-        self.minsize(1080, 720)
+        self.geometry("1280x940")
+        self.minsize(1080, 800)
 
         # 全局字体
         style = ttk.Style(self)
@@ -119,6 +122,26 @@ class MainWindow(tk.Tk):
         self.var_seed = tk.StringVar(value="")
         ttk.Label(left, text="随机种子（留空=随机）").pack(anchor="w", pady=(14, 2))
         ttk.Entry(left, textvariable=self.var_seed).pack(fill="x")
+
+        # ---- 智能选号（独立模块） ----
+        ttk.Label(left, text="智能选号", font=FONT_UI_BOLD).pack(anchor="w", pady=(14, 2))
+        ttk.Label(
+            left,
+            text="综合 红球频率 / 蓝球频率 / 红球遗漏 / 奇偶比 / 和值分布 / 三区比\n"
+                 "及连号·重号·覆盖度，按统计概率打分选号",
+            font=("宋体", 12),
+        ).pack(anchor="w")
+        self.var_smart_groups = tk.IntVar(value=GENERATE_GROUP_COUNT)
+        smart_row = ttk.Frame(left)
+        smart_row.pack(fill="x", pady=(4, 2))
+        ttk.Label(smart_row, text="号组数量").pack(side="left")
+        ttk.Spinbox(
+            smart_row, from_=1, to=50, width=6,
+            textvariable=self.var_smart_groups, font=FONT_UI,
+        ).pack(side="left", padx=6)
+        ttk.Button(
+            left, text="智能选号", command=self.on_smart_pick,
+        ).pack(fill="x", pady=(4, 6))
 
         self.progress = ttk.Progressbar(left, mode="determinate")
         self.progress.pack(fill="x", pady=18)
@@ -219,10 +242,10 @@ class MainWindow(tk.Tk):
         ttk.Button(btn_row, text="清空日志", command=self.clear_log).pack(side="right", padx=6)
 
         self.log_text = tk.Text(
-            frame, height=10, font=FONT_LOG, wrap="word",
+            frame, height=14, font=FONT_LOG, wrap="word",
             state="disabled", background="#f6f8fa"
         )
-        self.log_text.pack(fill="x")
+        self.log_text.pack(fill="both", expand=True)
 
     def _build_data_tab(self):
         cols = ("issue", "date", "reds", "blue", "sum")
@@ -248,7 +271,21 @@ class MainWindow(tk.Tk):
                         ("号码", "出现次数", "频率", "遗漏期数")):
             self.analysis_tree.heading(c, text=t)
             self.analysis_tree.column(c, width=120, anchor="center")
-        self.analysis_tree.pack(fill="both", expand=True)
+        self.analysis_tree.pack(fill="both", expand=True, pady=(0, 4))
+
+        # 任务4：号码重复出现间隔天数统计表
+        ttk.Label(self.tab_analysis, text="号码重复出现间隔天数统计（相邻两次出现的天数间隔）",
+                  font=FONT_UI_BOLD).pack(anchor="w", pady=(4, 0))
+        self.interval_tree = ttk.Treeview(
+            self.tab_analysis,
+            columns=("num", "type", "avg", "min", "max", "cur", "times"),
+            show="headings",
+        )
+        for c, t in zip(("num", "type", "avg", "min", "max", "cur", "times"),
+                        ("号码", "球类", "平均间隔(天)", "最短(天)", "最长(天)", "当前未现(天)", "出现次数")):
+            self.interval_tree.heading(c, text=t)
+            self.interval_tree.column(c, width=90, anchor="center")
+        self.interval_tree.pack(fill="both", expand=True)
 
     def _build_result_tab(self):
         cols = ("seq", "reds", "blue", "sum", "odd_even", "zone", "consec", "repeat")
@@ -274,6 +311,8 @@ class MainWindow(tk.Tk):
                    command=self.export_groups_csv).pack(side="left", padx=6)
         ttk.Button(ops, text="导出 TXT",
                    command=self.export_groups_txt).pack(side="left", padx=6)
+        ttk.Button(ops, text="查看选号",
+                   command=self.on_view_batches).pack(side="left", padx=6)
 
     # ---------- 事件 ----------
     def on_download(self):
@@ -334,16 +373,22 @@ class MainWindow(tk.Tk):
             auto_close_tip(self, "提示", "请先执行数据分析。", kind="warning")
             return
         self._set_busy(True)
+        # 主线程先读取所有 Tk 变量，再传入后台线程（避免跨线程访问 Tcl）
+        strategy = self.var_strategy.get()
+        win = self.var_window.get()
+        seed_val = int(self.var_seed.get()) if self.var_seed.get().strip() else None
+        sum_min = self.var_sum_min.get()
+        sum_max = self.var_sum_max.get()
 
         def worker():
             try:
                 params = GenerateParams(
-                    strategy=self.var_strategy.get(),
-                    window=self.var_window.get(),
+                    strategy=strategy,
+                    window=win,
                     group_count=GENERATE_GROUP_COUNT,
-                    seed=int(self.var_seed.get()) if self.var_seed.get().strip() else None,
-                    sum_min=self.var_sum_min.get(),
-                    sum_max=self.var_sum_max.get(),
+                    seed=seed_val,
+                    sum_min=sum_min,
+                    sum_max=sum_max,
                 )
                 latest = self._latest_reds()
                 generator = NumberGenerator(self._last_analysis, latest)
@@ -369,6 +414,84 @@ class MainWindow(tk.Tk):
                 )
             except Exception as exc:
                 self.msg_queue.put(("error", f"生成失败：{exc}"))
+            finally:
+                self.msg_queue.put(("idle", None))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def on_smart_pick(self):
+        """智能选号：调用独立模块 SmartPicker，按统计概率打分选出指定号组数量。"""
+        if self._busy:
+            return
+        if self._last_analysis is None:
+            auto_close_tip(self, "提示", "请先执行数据分析。", kind="warning")
+            return
+
+        try:
+            group_count = self.var_smart_groups.get()
+            if group_count < 1 or group_count > 50:
+                auto_close_tip(self, "提示", "号组数量须在 1~50 之间。",
+                               kind="warning")
+                return
+        except tk.TclError:
+            auto_close_tip(self, "提示", "号组数量须为整数。", kind="warning")
+            return
+
+        self._set_busy(True)
+        # 关键：所有 Tk 变量必须在主线程读取，再传入 worker。
+        # 后台线程调用 tk.IntVar.get()/StringVar.get() 会触碰 Tcl 主循环，
+        # 报 "main thread is not in main loop"。
+        seed_val = int(self.var_seed.get()) if self.var_seed.get().strip() else None
+        sum_min = self.var_sum_min.get()
+        sum_max = self.var_sum_max.get()
+        win = self._last_analysis.window
+
+        def worker():
+            try:
+                params = SmartParams(
+                    window=win,
+                    group_count=group_count,
+                    seed=seed_val,
+                    sum_min=sum_min,
+                    sum_max=sum_max,
+                )
+                latest = self._latest_reds()
+                # 任务1：自动排除历史开奖号码 —— 收集全部历史的
+                # (红球升序元组, 蓝球) 组合作为排除集，避免智能选号产出
+                # 与任何一期历史开奖完全相同的组合。
+                exclude_combos = self._history_exclude_combos()
+                picker = SmartPicker(self._last_analysis, latest, exclude_combos)
+                groups = picker.pick(params)
+
+                # 智能选号结果落库：strategy 标记为 smart，便于与随机生成区分
+                smart_params = GenerateParams(
+                    strategy="smart",
+                    window=params.window,
+                    group_count=params.group_count,
+                    seed=params.seed,
+                    sum_min=params.sum_min,
+                    sum_max=params.sum_max,
+                )
+                gen_db = GenerateDB(GenerateDB.new_file_path())
+                snapshot = {
+                    "window": self._last_analysis.window,
+                    "total": self._last_analysis.total,
+                    "latest_issue": self._last_analysis.summary["latest_issue"],
+                    "red_hot": self._last_analysis.summary["red_hot"],
+                    "red_cold": self._last_analysis.summary["red_cold"],
+                    "blue_hot": self._last_analysis.summary["blue_hot"],
+                    "blue_cold": self._last_analysis.summary["blue_cold"],
+                    "avg_sum": self._last_analysis.summary["avg_sum"],
+                }
+                batch_id = gen_db.save_batch(
+                    smart_params, groups, snapshot,
+                    self._last_analysis.summary["latest_issue"],
+                )
+                self.msg_queue.put(
+                    ("generated", (groups, gen_db.file_path, batch_id))
+                )
+            except Exception as exc:
+                self.msg_queue.put(("error", f"智能选号失败：{exc}"))
             finally:
                 self.msg_queue.put(("idle", None))
 
@@ -431,6 +554,16 @@ class MainWindow(tk.Tk):
         except Exception as exc:
             self.log_bus.error(f"无法打开生成目录：{exc}")
             error_dialog(self, "错误", f"无法打开生成目录：\n{exc}\n目录路径：{GENERATED_DIR}")
+
+    def on_view_batches(self):
+        """任务3：查看选号 —— 浏览 data/generated/ 下所有历史生成批次，
+        点选某批次可将其号码载入结果页（并设为 _last_groups 以便导出）。"""
+        batches = GenerateDB.list_batches()
+        if not batches:
+            auto_close_tip(self, "提示", "暂无历史生成批次。\n请先「生成号码」或「智能选号」。",
+                           kind="warning")
+            return
+        ViewBatchesDialog(self, batches)
 
     def copy_all_results(self):
         if not self._last_groups:
@@ -530,12 +663,44 @@ class MainWindow(tk.Tk):
                 values=(f"{r['num']:02d}", r["count"],
                         f"{r['rate'] * 100:.2f}%", r["missing"])
             )
+
+        # 任务4：号码重复出现间隔天数统计
+        self._render_interval_stats(result)
+
         s = result.summary
         self.log_bus.info(
             f"统计完成：窗口={result.window or '全部'}，共 {result.total} 期；"
             f"最新期号 {s['latest_issue']}；热号 {s['red_hot']}；"
             f"冷号 {s['red_cold']}；蓝球热 {s['blue_hot']}；平均和值 {s['avg_sum']}"
         )
+
+    def _render_interval_stats(self, result):
+        """把号码重复出现间隔天数统计渲染到 interval_tree。"""
+        for row in self.interval_tree.get_children():
+            self.interval_tree.delete(row)
+        try:
+            win = result.window or 0
+            # interval 统计需按时间序取历史行；window=0 表示全部
+            limit = None if win == 0 else win
+            rows = self.db.fetch_all(limit=limit)
+            rows = [dict(r) for r in rows]
+            # fetch_all 默认 issue DESC，间隔计算需升序
+            rows.reverse()
+            stats = compute_interval_stats(rows)
+            for num, st in sorted(stats.get("red", {}).items()):
+                self.interval_tree.insert(
+                    "", "end",
+                    values=(f"{num:02d}", "红球", st["avg"], st["min"],
+                            st["max"], st["cur_missing_days"], st["times"]),
+                    tags=("red",))
+            for num, st in sorted(stats.get("blue", {}).items()):
+                self.interval_tree.insert(
+                    "", "end",
+                    values=(f"{num:02d}", "蓝球", st["avg"], st["min"],
+                            st["max"], st["cur_missing_days"], st["times"]),
+                    tags=("blue",))
+        except Exception as exc:
+            self.log_bus.error(f"间隔天数统计失败：{exc}")
 
     def _render_result(self, groups):
         for row in self.result_tree.get_children():
@@ -556,6 +721,17 @@ class MainWindow(tk.Tk):
             return []
         r = rows[0]
         return [r[f"red{i}"] for i in range(1, 7)]
+
+    def _history_exclude_combos(self) -> set[tuple]:
+        """收集全部历史开奖的 (红球升序元组, 蓝球) 组合，供智能选号排除。
+
+        读 2000+ 期，一次构建，O(n) 完成；结果在 worker 线程里用。
+        """
+        combos: set[tuple] = set()
+        for r in self.db.fetch_all(limit=None):
+            reds = tuple(sorted(r[f"red{i}"] for i in range(1, 7)))
+            combos.add((reds, r["blue"]))
+        return combos
 
     def _set_busy(self, busy: bool):
         self._busy = busy
@@ -640,3 +816,116 @@ class ManualInputDialog(tk.Toplevel):
                 kind="success"
             )
         self.destroy()
+
+
+class ViewBatchesDialog(tk.Toplevel):
+    """查看选号：浏览历史生成批次，载入号码到主窗口结果页。"""
+
+    def __init__(self, master, batches: list[dict]):
+        super().__init__(master)
+        self.title("查看选号 - 历史生成批次")
+        self.geometry("880x680")
+        self.master_app = master
+
+        # 上：批次列表
+        ttk.Label(self, text="历史批次（点击载入号码）",
+                  font=FONT_UI_BOLD).pack(anchor="w", padx=10, pady=(8, 2))
+        cols = ("time", "strategy", "window", "groups", "latest")
+        self.batch_tree = ttk.Treeview(
+            self, columns=cols, show="headings", height=5)
+        for c, w, t in zip(cols, (150, 90, 80, 80, 130),
+                           ("生成时间", "策略", "窗口", "组数", "截至期号")):
+            self.batch_tree.heading(c, text=t)
+            self.batch_tree.column(c, width=w, anchor="center")
+        self.batch_tree.pack(fill="both", expand=True, padx=10, pady=(0, 4))
+        for i, b in enumerate(batches):
+            strat = b["strategy"] or "-"
+            self.batch_tree.insert(
+                "", "end", iid=str(i),
+                values=(b["created_at"], strat, b["window"],
+                        b["group_count"], b["source_max_issue"] or "-"))
+        self.batch_tree.bind("<Double-1>", self._on_double_click)
+        ttk.Button(self, text="载入选中批次",
+                   command=self._load_selected).pack(anchor="e", padx=10, pady=4)
+
+        # 下：载入后的号码预览
+        cols2 = ("seq", "reds", "blue", "sum", "odd_even", "zone",
+                 "consec", "repeat")
+        self.num_tree = ttk.Treeview(self, columns=cols2, show="headings",
+                                     height=12)
+        for c, t, w in zip(
+            cols2, ("序号", "红球", "蓝球", "和值", "奇偶", "三区", "连号", "重号"),
+            (50, 220, 60, 60, 70, 90, 60, 60)):
+            self.num_tree.heading(c, text=t)
+            self.num_tree.column(c, width=w, anchor="center")
+        # 加垂直滚动条，组数多于可视行数时可上下滚动，10 组完整可见
+        num_sb = ttk.Scrollbar(self, orient="vertical",
+                               command=self.num_tree.yview)
+        self.num_tree.configure(yscrollcommand=num_sb.set)
+        self.num_tree.pack(side="left", fill="both", expand=True,
+                           padx=(10, 0), pady=(0, 10))
+        num_sb.pack(side="left", fill="y", padx=(0, 10))
+
+        self._batches = batches
+        # 默认选中首行，保证"载入选中批次"始终有目标；
+        # 同时 grab 模态，避免焦点丢失导致按钮点击落空。
+        if batches:
+            self.batch_tree.selection_set("0")
+            self.batch_tree.focus("0")
+        self._load_selected()
+        self.transient(master)
+        try:
+            self.grab_set()
+        except tk.TclError:
+            pass
+
+    def _load_selected(self):
+        sel = self.batch_tree.selection()
+        if not sel:
+            # 未选中时自动落到首行，避免"载入选中批次"无反应
+            children = self.batch_tree.get_children()
+            if not children:
+                return
+            sel = (children[0],)
+        b = self._batches[int(sel[0])]
+        try:
+            gen_db = GenerateDB(Path(b["file"]))
+            groups = gen_db.load_batch_numbers(b["batch_id"])
+        except Exception as exc:
+            self.master_app.log_bus.error(f"载入批次 {b['batch_id'][:8]} 失败：{exc}")
+            return
+        if not groups:
+            self.master_app.log_bus.error(
+                f"批次 {b['batch_id'][:8]} 无号码记录（文件可能已损坏）。")
+            return
+        for row in self.num_tree.get_children():
+            self.num_tree.delete(row)
+        for i, g in enumerate(groups, 1):
+            reds = " ".join(f"{n:02d}" for n in g["reds"])
+            self.num_tree.insert(
+                "", "end",
+                values=(i, reds, f"{g['blue']:02d}", g.get("red_sum", "-"),
+                         g.get("odd_even", "-"), g.get("zone_ratio", "-"),
+                         g.get("consecutive", "-"), g.get("repeat_last", "-")))
+        # 同步到主窗口结果页 + 供导出
+        self.master_app._last_groups = groups
+        self.master_app._last_gen_db_path = b["file"]
+        self.master_app._render_result(groups)
+        self.master_app.notebook.select(self.master_app.tab_result)
+        self.master_app.log_bus.info(
+            f"载入批次 {b['batch_id'][:8]}（{b['created_at']}，"
+            f"{b['strategy'] or '未知策略'}，{len(groups)} 组）")
+
+    def _on_double_click(self, _event):
+        sel = self.batch_tree.selection()
+        if sel:
+            self.batch_tree.selection_clear()
+            self.batch_tree.selection_add(sel[0])
+        self._load_selected()
+
+    def destroy(self):
+        try:
+            self.grab_release()
+        except tk.TclError:
+            pass
+        super().destroy()

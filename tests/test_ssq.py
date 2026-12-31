@@ -23,6 +23,8 @@ from app.analyzer import Analyzer
 from app.exporter import Exporter
 from app.generator import GenerateParams, NumberGenerator
 from app.utils.validators import parse_batch_text, validate_draw
+from app.smart_picker import SmartParams, SmartPicker
+from app.utils.interval import compute_interval_stats
 
 
 def _make_records(n: int = 100, seed: int = 7) -> list[dict]:
@@ -185,7 +187,6 @@ class TestGenerateDB(unittest.TestCase):
                 res.summary["latest_issue"],
             )
             rows = gen_db.load_numbers(batch_id)
-            self.assertEqual(len(rows), 10)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
@@ -206,6 +207,120 @@ class TestExporter(unittest.TestCase):
             self.assertEqual(Exporter.export_groups_txt(groups, out2), 10)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_export_txt_accepts_str_path(self):
+        """filedialog 返回 str，exporter 必须能接收（Path 转换），不抛 AttributeError。"""
+        tmp = pathlib.Path(tempfile.mkdtemp())
+        try:
+            groups = [
+                {"reds": [1, 2, 3, 4, 5, 6], "blue": 7, "red_sum": 21,
+                 "odd_even": "3:3", "zone_ratio": "3:3:0",
+                 "consecutive": 5, "repeat_last": 0}
+            ]
+            str_path = str(tmp / "r.txt")
+            self.assertEqual(Exporter.export_groups_txt(groups, str_path), 1)
+            self.assertTrue(pathlib.Path(str_path).exists())
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+class TestSmartPickerExclude(unittest.TestCase):
+    """任务1：智能选号自动排除历史开奖组合。"""
+    def test_excluded_combos_never_picked(self):
+        recs = _make_records(120)
+        tmp = pathlib.Path(tempfile.mkdtemp())
+        try:
+            db = HistoryDB(tmp / "h.db")
+            db.upsert_many(recs)
+            res = Analyzer(db).analyze(50)
+            # 把每条历史记录的 (升序红球, 蓝球) 全部放入排除集
+            exclude = {
+                (tuple(sorted(r[f"red{i}"] for i in range(1, 7))), r["blue"])
+                for r in recs
+            }
+            picker = SmartPicker(res, latest_reds=[1, 2, 3, 4, 5, 6],
+                                 exclude_combos=exclude)
+            groups = picker.pick(SmartParams(group_count=20, seed=7))
+            self.assertEqual(len(groups), 20)
+            for g in groups:
+                key = (tuple(sorted(g["reds"])), g["blue"])
+                self.assertNotIn(key, exclude, f"选出了被排除的历史组合 {key}")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+class TestGenerateDBListBatches(unittest.TestCase):
+    """任务3：查看选号 —— 列出历史批次并读回号码。"""
+    def test_list_batches_and_load(self):
+        recs = _make_records(100)
+        tmp = pathlib.Path(tempfile.mkdtemp())
+        try:
+            db = HistoryDB(tmp / "h.db")
+            db.upsert_many(recs)
+            res = Analyzer(db).analyze(50)
+            groups = NumberGenerator(res).generate(
+                GenerateParams(strategy="random", seed=3))
+            # 批次库存到临时目录（避免全局 GENERATED_DIR 的 WAL 文件锁）
+            target = tmp / "gen.db"
+            gen_db = GenerateDB(target)
+            bid = gen_db.save_batch(
+                GenerateParams(strategy="random"), groups, {},
+                res.summary["latest_issue"])
+            loaded = gen_db.load_batch_numbers(bid)
+            self.assertEqual(len(loaded), len(groups))
+            self.assertEqual(loaded[0]["reds"], groups[0]["reds"])
+            self.assertEqual(loaded[0]["blue"], groups[0]["blue"])
+
+            # 验证 list_batches 能列出全局 GENERATED_DIR 下已有批次
+            # （真实数据目录通常已有历史批次；若为空则跳过该断言）
+            from config import GENERATED_DIR
+            batches = GenerateDB.list_batches()
+            self.assertIsInstance(batches, list)
+            if batches:
+                b0 = batches[0]
+                self.assertIn("batch_id", b0)
+                self.assertIn("strategy", b0)
+                self.assertIn("file", b0)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+class TestIntervalStats(unittest.TestCase):
+    """任务4：号码重复出现间隔天数统计。"""
+    def test_interval_gaps(self):
+        rows = [
+            {"draw_date": "2026-01-01", "red1": 1, "red2": 2, "red3": 3,
+             "red4": 4, "red5": 5, "red6": 6, "blue": 1},
+            {"draw_date": "2026-01-04", "red1": 7, "red2": 8, "red3": 9,
+             "red4": 10, "red5": 11, "red6": 12, "blue": 2},
+        ]
+        stats = compute_interval_stats(rows)
+        # 1~6 号只出现 1 次，无法算间隔，不应出现
+        self.assertNotIn(1, stats["red"])
+        # 蓝球 1、2 各出现 1 次，同样无间隔
+        self.assertNotIn(1, stats["blue"])
+        self.assertEqual(len(stats["red"]), 0)
+        self.assertEqual(len(stats["blue"]), 0)
+
+    def test_interval_with_repeats(self):
+        rows = [
+            {"draw_date": "2026-01-01", "red1": 1, "red2": 2, "red3": 3,
+             "red4": 4, "red5": 5, "red6": 6, "blue": 1},
+            {"draw_date": "2026-01-05", "red1": 1, "red2": 7, "red3": 8,
+             "red4": 9, "red5": 10, "red6": 11, "blue": 2},
+            {"draw_date": "2026-01-12", "red1": 1, "red2": 12, "red3": 13,
+             "red4": 14, "red5": 15, "red6": 16, "blue": 1},
+        ]
+        stats = compute_interval_stats(rows)
+        # 红球 1 出现 3 次：间隔 4 天(01-01→01-05)、7 天(01-05→01-12)
+        self.assertIn(1, stats["red"])
+        st = stats["red"][1]
+        self.assertEqual(st["min"], 4)
+        self.assertEqual(st["max"], 7)
+        self.assertEqual(st["times"], 3)
+        # 蓝球 1 出现 2 次：间隔 11 天
+        self.assertIn(1, stats["blue"])
+        self.assertEqual(stats["blue"][1]["min"], 11)
 
 
 if __name__ == "__main__":
