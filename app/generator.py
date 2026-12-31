@@ -6,8 +6,6 @@ import random
 from dataclasses import dataclass, field
 from typing import Any
 
-import polars as pl
-
 from config import GENERATE_GROUP_COUNT, RED_MAX, RED_MIN, BLUE_MAX, BLUE_MIN
 
 
@@ -37,8 +35,8 @@ class NumberGenerator:
     def _red_weights(self) -> dict[int, float]:
         freq = self.analysis.red_freq
         miss = self.analysis.red_missing
-        freq_map = {r["num"]: r["count"] for r in freq.iter_rows(named=True)}
-        miss_map = {r["num"]: r["missing"] for r in miss.iter_rows(named=True)}
+        freq_map = {r["num"]: r["count"] for r in freq}
+        miss_map = {r["num"]: r["missing"] for r in miss}
 
         max_freq = max(freq_map.values()) or 1
         max_miss = max(miss_map.values()) or 1
@@ -53,8 +51,8 @@ class NumberGenerator:
     def _blue_weights(self) -> dict[int, float]:
         freq = self.analysis.blue_freq
         miss = self.analysis.blue_missing
-        freq_map = {r["blue"]: r["count"] for r in freq.iter_rows(named=True)}
-        miss_map = {r["blue"]: r["missing"] for r in miss.iter_rows(named=True)}
+        freq_map = {r["blue"]: r["count"] for r in freq}
+        miss_map = {r["blue"]: r["missing"] for r in miss}
         max_freq = max(freq_map.values()) or 1
         max_miss = max(miss_map.values()) or 1
         return {

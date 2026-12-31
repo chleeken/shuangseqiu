@@ -10,7 +10,7 @@
   - 奇偶比饼图
   - 三区比水平条形图
 
-每个 draw_* 方法接收 Polars DataFrame（或 list[dict]），内部用 to_list 提取列。
+每个 draw_* 方法接收 list[dict]（AnalysisResult 各维度统计结果）。
 窗口 resize 时自动重绘。
 """
 from __future__ import annotations
@@ -109,23 +109,12 @@ class ChartPanel(tk.Frame):
     # ---------- 内部：数据提取 ----------
     @staticmethod
     def _col(df: Any, col_name: str) -> list:
-        """从 Polars DataFrame 或 list[dict] 提取一列。
-
-        Polars DataFrame 没有顶层 to_list（那是 Series 的方法），
-        故用 isinstance 判断 + df[col_name].to_list()；list[dict] 走列表推导。
-        """
-        if hasattr(df, "select") and hasattr(df, "height"):
-            # Polars DataFrame
-            return df[col_name].to_list()
+        """从 list[dict] 统计结果提取一列。"""
         return [r[col_name] for r in df]
 
     @staticmethod
     def _rows_sorted_by_num(df: Any) -> list[dict]:
-        if hasattr(df, "iter_rows"):
-            rows = list(df.iter_rows(named=True))
-        else:
-            rows = df
-        return sorted(rows, key=lambda r: r["num"])
+        return sorted(df, key=lambda r: r["num"])
 
     # ---------- 内部：绘制实现 ----------
     def _draw_bar(self, nums, values, title, color, x_label, y_label):

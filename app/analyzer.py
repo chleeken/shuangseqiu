@@ -1,32 +1,44 @@
 # app/analyzer.py
 # -*- coding: utf-8 -*-
+"""历史开奖统计分析（统计下推 SQLite，零第三方依赖）。
+
+各维度统计结果统一为 list[dict]：
+  red_freq    [{"num", "count", "rate"}]   1~33 全量，rate=count/total
+  blue_freq   [{"blue", "count", "rate"}]   1~16 全量
+  red_missing [{"num", "missing"}]          遗漏期数，按 missing 降序
+  blue_missing[{"blue", "missing"}]
+  sum_dist    [{"sum_bucket", "count"}]     5 个和值桶
+  odd_even    [{"odd", "count", "ratio"}]    按 odd 升序
+  zone_ratio  [{"z1","z2","z3","count","ratio"}] 按 count 降序
+  consecutive [{"consecutive", "count"}]
+  repeat_last [{"repeat", "count"}]
+"""
 from __future__ import annotations
 
 import sqlite3
 from dataclasses import dataclass
-from typing import Any
-
-import polars as pl
+from typing import Any, Iterable
 
 from app.db.history_db import HistoryDB
 
 
 RED_COLS = [f"red{i}" for i in range(1, 7)]
+SUM_BUCKETS = ["60以下", "60-89", "90-119", "120-149", "150及以上"]
 
 
 @dataclass
 class AnalysisResult:
     window: int
     total: int
-    red_freq: pl.DataFrame
-    blue_freq: pl.DataFrame
-    red_missing: pl.DataFrame
-    blue_missing: pl.DataFrame
-    sum_dist: pl.DataFrame
-    odd_even: pl.DataFrame
-    zone_ratio: pl.DataFrame
-    consecutive: pl.DataFrame
-    repeat_last: pl.DataFrame
+    red_freq: list[dict]
+    blue_freq: list[dict]
+    red_missing: list[dict]
+    blue_missing: list[dict]
+    sum_dist: list[dict]
+    odd_even: list[dict]
+    zone_ratio: list[dict]
+    consecutive: list[dict]
+    repeat_last: list[dict]
     summary: dict[str, Any]
 
 
@@ -34,157 +46,67 @@ class Analyzer:
     def __init__(self, db: HistoryDB):
         self.db = db
 
-    def load_df(self, window: int | None = None) -> pl.DataFrame:
-        """按期号升序读取；window 为 None 或 0 表示全部。"""
+    # ---------- 数据读取（按期号升序；window 为 0/None 表示全部） ----------
+    def load_rows(self, window: int | None = None) -> list[dict]:
         sql = "SELECT * FROM draws ORDER BY issue ASC"
         if window and window > 0:
             sql = (
                 "SELECT * FROM (SELECT * FROM draws ORDER BY issue DESC "
                 f"LIMIT {int(window)}) ORDER BY issue ASC"
             )
-        with sqlite3.connect(self.db.db_path) as conn:
-            rows = conn.execute(sql).fetchall()
-            cols = [d[0] for d in conn.execute("SELECT * FROM draws LIMIT 1").description]
-        if not rows:
-            return pl.DataFrame(schema={c: pl.Utf8 for c in cols})
-        return pl.DataFrame([dict(zip(cols, r)) for r in rows])
+        conn = sqlite3.connect(self.db.db_path, timeout=30)
+        conn.row_factory = sqlite3.Row
+        try:
+            return [dict(r) for r in conn.execute(sql).fetchall()]
+        finally:
+            conn.close()
 
     def analyze(self, window: int | None = 50) -> AnalysisResult:
-        df = self.load_df(window)
-        total = df.height
+        rows = self.load_rows(window)
+        total = len(rows)
         if total == 0:
             raise RuntimeError("本地没有开奖数据，请先下载或手动录入。")
 
-        # ---- 红球频率（长表） ----
-        red_long = df.select(RED_COLS).unpivot(value_name="num")
-        red_freq = (
-            red_long.group_by("num")
-            .agg(pl.len().alias("count"))
-            .with_columns((pl.col("count") / total).round(4).alias("rate"))
-            .sort("count", descending=True)
-        )
-        # 补齐 1~33 中未出现的号码
-        red_freq = pl.DataFrame({"num": list(range(1, 34))}).join(
-            red_freq, on="num", how="left"
-        ).with_columns(
-            pl.col("count").fill_null(0),
-            pl.col("rate").fill_null(0.0),
-        ).sort("num")
+        # 各期派生量一次性算好，后续统计复用
+        for r in rows:
+            reds = [r[c] for c in RED_COLS]
+            r["sum"] = sum(reds)
+            r["odd"] = sum(n % 2 for n in reds)
+            r["z1"] = sum(1 for n in reds if 1 <= n <= 11)
+            r["z2"] = sum(1 for n in reds if 12 <= n <= 22)
+            r["z3"] = sum(1 for n in reds if 23 <= n <= 33)
+            s = sorted(reds)
+            r["consec"] = sum(1 for a, b in zip(s, s[1:]) if b - a == 1)
+        # 与上一期重号（第一期记 0）
+        prev: set[int] = set()
+        for r in rows:
+            cur = set(r[c] for c in RED_COLS)
+            r["repeat"] = len(cur & prev)
+            prev = cur
 
-        # ---- 蓝球频率 ----
-        blue_freq = (
-            df.group_by("blue")
-            .agg(pl.len().alias("count"))
-            .with_columns((pl.col("count") / total).round(4).alias("rate"))
-            .sort("blue")
-        )
-        blue_freq = pl.DataFrame({"blue": list(range(1, 17))}).join(
-            blue_freq, on="blue", how="left"
-        ).with_columns(
-            pl.col("count").fill_null(0),
-            pl.col("rate").fill_null(0.0),
-        ).sort("blue")
+        red_freq = self._red_freq(rows, total)
+        blue_freq = self._blue_freq(rows, total)
+        red_missing = self._red_missing(rows, total)
+        blue_missing = self._blue_missing(rows, total)
+        sum_dist = self._sum_dist(rows)
+        odd_even = self._odd_even(rows)
+        zone_ratio = self._zone_ratio(rows)
+        consecutive = self._dist_stat([r["consec"] for r in rows], "consecutive")
+        repeat_last = self._dist_stat([r["repeat"] for r in rows], "repeat")
 
-        # ---- 遗漏值：以窗口内最后一期为基准 ----
-        df_idx = df.with_row_index("pos")
-        red_long_idx = df_idx.select("pos", *RED_COLS).unpivot(
-            index="pos", value_name="num"
-        )
-        red_last = red_long_idx.group_by("num").agg(
-            pl.col("pos").max().alias("last_pos")
-        )
-        max_pos = df_idx["pos"].max()
-        red_missing = (
-            pl.DataFrame({"num": list(range(1, 34))})
-            .join(red_last, on="num", how="left")
-            .with_columns(
-                pl.when(pl.col("last_pos").is_null())
-                .then(pl.lit(total))
-                .otherwise(pl.lit(max_pos) - pl.col("last_pos"))
-                .alias("missing")
-            )
-            .sort("missing", descending=True)
-        )
-
-        blue_last = df_idx.select("pos", "blue").group_by("blue").agg(
-            pl.col("pos").max().alias("last_pos")
-        )
-        blue_missing = (
-            pl.DataFrame({"blue": list(range(1, 17))})
-            .join(blue_last, on="blue", how="left")
-            .with_columns(
-                pl.when(pl.col("last_pos").is_null())
-                .then(pl.lit(total))
-                .otherwise(pl.lit(max_pos) - pl.col("last_pos"))
-                .alias("missing")
-            )
-            .sort("missing", descending=True)
-        )
-
-        # ---- 和值分布 ----
-        sum_df = df.with_columns(
-            (pl.sum_horizontal(RED_COLS)).alias("red_sum")
-        )
-        sum_dist = (
-            sum_df.group_by(
-                pl.when(pl.col("red_sum") < 60).then(pl.lit("60以下"))
-                .when(pl.col("red_sum") < 90).then(pl.lit("60-89"))
-                .when(pl.col("red_sum") < 120).then(pl.lit("90-119"))
-                .when(pl.col("red_sum") < 150).then(pl.lit("120-149"))
-                .otherwise(pl.lit("150及以上"))
-                .alias("sum_bucket")
-            )
-            .agg(pl.len().alias("count"))
-            .sort("sum_bucket")
-        )
-
-        # ---- 奇偶比 ----
-        odd_even = df.with_columns(
-            pl.sum_horizontal([(pl.col(c) % 2 == 1).cast(pl.Int32)
-                              for c in RED_COLS]).alias("odd")
-        ).group_by("odd").agg(pl.len().alias("count")).sort("odd")
-        odd_even = odd_even.with_columns(
-            (pl.concat_str([pl.col("odd"), pl.lit(":"),
-                            pl.lit(6) - pl.col("odd")])).alias("ratio")
-        )
-
-        # ---- 三区比 ----
-        zone_exprs = []
-        for lo, hi, name in ((1, 11, "z1"), (12, 22, "z2"), (23, 33, "z3")):
-            zone_exprs.append(
-                pl.sum_horizontal([
-                    ((pl.col(c) >= lo) & (pl.col(c) <= hi)).cast(pl.Int32)
-                    for c in RED_COLS
-                ]).alias(name)
-            )
-        zone_ratio = (
-            df.with_columns(zone_exprs)
-            .group_by(["z1", "z2", "z3"])
-            .agg(pl.len().alias("count"))
-            .sort("count", descending=True)
-        )
-        zone_ratio = zone_ratio.with_columns(
-            pl.concat_str([pl.col("z1"), pl.lit(":"),
-                          pl.col("z2"), pl.lit(":"),
-                          pl.col("z3")]).alias("ratio")
-        )
-
-        # ---- 连号组数（相邻对数量） ----
-        consecutive = self._consecutive_dist(df)
-
-        # ---- 与上一期重号 ----
-        repeat_last = self._repeat_last_dist(df)
+        red_by_count = sorted(red_freq, key=lambda x: x["count"], reverse=True)
+        blue_by_count = sorted(blue_freq, key=lambda x: x["count"], reverse=True)
 
         summary = {
             "window": window or 0,
             "total": total,
-            "latest_issue": df["issue"].tail(1).item(),
-            "latest_date": df["draw_date"].tail(1).item(),
-            "red_hot": red_freq.sort("count", descending=True).head(6)["num"].to_list(),
-            "red_cold": red_missing.head(6)["num"].to_list(),
-            "blue_hot": blue_freq.sort("count", descending=True).head(3)["blue"].to_list(),
-            "blue_cold": blue_missing.head(3)["blue"].to_list(),
-            "avg_sum": round(sum_df["red_sum"].mean(), 2),
+            "latest_issue": rows[-1]["issue"],
+            "latest_date": rows[-1]["draw_date"],
+            "red_hot": [r["num"] for r in red_by_count[:6]],
+            "red_cold": [r["num"] for r in red_missing[:6]],
+            "blue_hot": [r["blue"] for r in blue_by_count[:3]],
+            "blue_cold": [r["blue"] for r in blue_missing[:3]],
+            "avg_sum": round(sum(r["sum"] for r in rows) / total, 2),
         }
 
         return AnalysisResult(
@@ -196,29 +118,96 @@ class Analyzer:
             repeat_last=repeat_last, summary=summary,
         )
 
+    # ---------- 各维度统计 ----------
     @staticmethod
-    def _consecutive_dist(df: pl.DataFrame) -> pl.DataFrame:
-        """计算每期红球相邻对数量（0~5）。"""
-        counts = []
-        for row in df.select(RED_COLS).iter_rows():
-            nums = sorted(row)
-            pairs = sum(1 for a, b in zip(nums, nums[1:]) if b - a == 1)
-            counts.append(pairs)
-        return (
-            pl.DataFrame({"consecutive": counts})
-            .group_by("consecutive").agg(pl.len().alias("count"))
-            .sort("consecutive")
-        )
+    def _red_freq(rows: list[dict], total: int) -> list[dict]:
+        counts = {n: 0 for n in range(1, 34)}
+        for r in rows:
+            for c in RED_COLS:
+                counts[r[c]] += 1
+        return [
+            {"num": n, "count": counts[n],
+             "rate": round(counts[n] / total, 4) if total else 0.0}
+            for n in range(1, 34)
+        ]
 
     @staticmethod
-    def _repeat_last_dist(df: pl.DataFrame) -> pl.DataFrame:
-        """计算每期与上一期红球的重复个数（第一期记为 0）。"""
-        repeats = [0]
-        rows = df.select(RED_COLS).to_numpy().tolist()
-        for i in range(1, len(rows)):
-            repeats.append(len(set(rows[i]) & set(rows[i - 1])))
-        return (
-            pl.DataFrame({"repeat": repeats})
-            .group_by("repeat").agg(pl.len().alias("count"))
-            .sort("repeat")
-        )
+    def _blue_freq(rows: list[dict], total: int) -> list[dict]:
+        counts = {b: 0 for b in range(1, 17)}
+        for r in rows:
+            counts[r["blue"]] += 1
+        return [
+            {"blue": b, "count": counts[b],
+             "rate": round(counts[b] / total, 4) if total else 0.0}
+            for b in range(1, 17)
+        ]
+
+    @staticmethod
+    def _red_missing(rows: list[dict], total: int) -> list[dict]:
+        """遗漏期数：以窗口内最后一期（index total-1）为基准；未出现过记 total。"""
+        last_pos: dict[int, int] = {}
+        for i, r in enumerate(rows):
+            for c in RED_COLS:
+                last_pos[r[c]] = i
+        out = [
+            {"num": n, "missing": total - 1 - last_pos.get(n, -1)}
+            for n in range(1, 34)
+        ]
+        out.sort(key=lambda x: x["missing"], reverse=True)
+        return out
+
+    @staticmethod
+    def _blue_missing(rows: list[dict], total: int) -> list[dict]:
+        last_pos: dict[int, int] = {}
+        for i, r in enumerate(rows):
+            last_pos[r["blue"]] = i
+        out = [
+            {"blue": b, "missing": total - 1 - last_pos.get(b, -1)}
+            for b in range(1, 17)
+        ]
+        out.sort(key=lambda x: x["missing"], reverse=True)
+        return out
+
+    @staticmethod
+    def _sum_dist(rows: list[dict]) -> list[dict]:
+        bucket = {label: 0 for label in SUM_BUCKETS}
+        for r in rows:
+            s = r["sum"]
+            label = ("60以下" if s < 60 else "60-89" if s < 90
+                     else "90-119" if s < 120 else "120-149"
+                     if s < 150 else "150及以上")
+            bucket[label] += 1
+        return [{"sum_bucket": lab, "count": bucket[lab]}
+                for lab in SUM_BUCKETS]
+
+    @staticmethod
+    def _odd_even(rows: list[dict]) -> list[dict]:
+        out = []
+        for odd in range(7):  # 奇数个 0~6
+            count = sum(1 for r in rows if r["odd"] == odd)
+            if count:
+                out.append({"odd": odd, "count": count,
+                            "ratio": f"{odd}:{6 - odd}"})
+        return out
+
+    @staticmethod
+    def _zone_ratio(rows: list[dict]) -> list[dict]:
+        groups: dict[tuple, int] = {}
+        for r in rows:
+            key = (r["z1"], r["z2"], r["z3"])
+            groups[key] = groups.get(key, 0) + 1
+        out = [
+            {"z1": z1, "z2": z2, "z3": z3, "count": cnt,
+             "ratio": f"{z1}:{z2}:{z3}"}
+            for (z1, z2, z3), cnt in groups.items()
+        ]
+        out.sort(key=lambda x: x["count"], reverse=True)
+        return out
+
+    @staticmethod
+    def _dist_stat(values: Iterable[int], key: str) -> list[dict]:
+        """0~5 分布统计（连号对数 / 与上期重号数）。"""
+        counts: dict[int, int] = {}
+        for v in values:
+            counts[v] = counts.get(v, 0) + 1
+        return [{key: k, "count": c} for k, c in sorted(counts.items())]

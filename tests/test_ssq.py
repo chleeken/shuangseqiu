@@ -120,8 +120,8 @@ class TestAnalyzer(unittest.TestCase):
     def test_frequency_totals(self):
         res = Analyzer(self.db).analyze(50)
         self.assertEqual(res.total, 50)
-        red_total = sum(r["count"] for r in res.red_freq.iter_rows(named=True))
-        blue_total = sum(r["count"] for r in res.blue_freq.iter_rows(named=True))
+        red_total = sum(r["count"] for r in res.red_freq)
+        blue_total = sum(r["count"] for r in res.blue_freq)
         self.assertEqual(red_total, 50 * 6)
         self.assertEqual(blue_total, 50)
 

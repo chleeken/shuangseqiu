@@ -649,19 +649,16 @@ class MainWindow(tk.Tk):
             )
 
     def _render_analysis(self, result):
-        import polars as pl
         for row in self.analysis_tree.get_children():
             self.analysis_tree.delete(row)
-        # red_freq 只有 num/count/rate 三列；把 red_missing 的遗漏值按 num
-        # 左连接进来，再逐行渲染"号码/次数/频率/遗漏"四列。
-        merged = result.red_freq.join(
-            result.red_missing.select(["num", "missing"]), on="num", how="left"
-        )
-        for r in merged.iter_rows(named=True):
+        # red_freq 只有 num/count/rate；把 red_missing 的遗漏值按 num 关联，
+        # 再逐行渲染"号码/次数/频率/遗漏"四列。
+        miss_map = {r["num"]: r["missing"] for r in result.red_missing}
+        for r in result.red_freq:
             self.analysis_tree.insert(
                 "", "end",
                 values=(f"{r['num']:02d}", r["count"],
-                        f"{r['rate'] * 100:.2f}%", r["missing"])
+                        f"{r['rate'] * 100:.2f}%", miss_map.get(r["num"], 0))
             )
 
         # 任务4：号码重复出现间隔天数统计

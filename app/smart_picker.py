@@ -20,8 +20,6 @@ import random
 from dataclasses import dataclass, field
 from typing import Any
 
-import polars as pl
-
 from config import RED_MAX, RED_MIN, BLUE_MAX, BLUE_MIN
 from app.analyzer import AnalysisResult
 
@@ -65,32 +63,32 @@ class SmartPicker:
         self.exclude_combos = exclude_combos or set()
         self._precompute()
 
-    # ---------- 预计算：把各维度 DataFrame 转成打分用字典 ----------
+    # ---------- 预计算：把各维度 list[dict] 转成打分用字典 ----------
     def _precompute(self) -> None:
         a = self.analysis
         # 红球频率归一化（0~1）
-        rf = {r["num"]: r["rate"] for r in a.red_freq.iter_rows(named=True)}
+        rf = {r["num"]: r["rate"] for r in a.red_freq}
         self.red_freq = rf
         # 红球遗漏归一化（0~1，遗漏越大越冷）
-        max_miss = max((r["missing"] for r in a.red_missing.iter_rows(named=True)), default=1) or 1
+        max_miss = max((r["missing"] for r in a.red_missing), default=1) or 1
         self.red_miss = {r["num"]: r["missing"] / max_miss
-                         for r in a.red_missing.iter_rows(named=True)}
+                         for r in a.red_missing}
         # 蓝球频率 / 遗漏
-        bf = {r["blue"]: r["rate"] for r in a.blue_freq.iter_rows(named=True)}
-        bmax = max((r["missing"] for r in a.blue_missing.iter_rows(named=True)), default=1) or 1
+        bf = {r["blue"]: r["rate"] for r in a.blue_freq}
+        bmax = max((r["missing"] for r in a.blue_missing), default=1) or 1
         self.blue_freq = bf
         self.blue_miss = {r["blue"]: r["missing"] / bmax
-                          for r in a.blue_missing.iter_rows(named=True)}
+                          for r in a.blue_missing}
         # 和值分布：桶 -> 占全部期数比例
         total = a.total or 1
         self.sum_dist = {r["sum_bucket"]: r["count"] / total
-                         for r in a.sum_dist.iter_rows(named=True)}
+                         for r in a.sum_dist}
         # 奇偶比分布：ratio("odd:even") -> 比例
         self.odd_even = {r["ratio"]: r["count"] / total
-                         for r in a.odd_even.iter_rows(named=True)}
+                         for r in a.odd_even}
         # 三区比分布：ratio("z1:z2:z3") -> 比例
         self.zone = {r["ratio"]: r["count"] / total
-                     for r in a.zone_ratio.iter_rows(named=True)}
+                     for r in a.zone_ratio}
 
     # ---------- 单号打分 ----------
     def _red_num_score(self, n: int, p: SmartParams) -> float:
